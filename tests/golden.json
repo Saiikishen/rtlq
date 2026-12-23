@@ -1,0 +1,130 @@
+[
+  {
+    "model": "manual_fixture",
+    "target": "top.y[0]",
+    "before": [
+      "top.b[4]",
+      "top.mask[0]"
+    ],
+    "after": [
+      "top.b[3]",
+      "top.mask[0]"
+    ],
+    "removed": [
+      "top.b[4]"
+    ],
+    "added": [
+      "top.b[3]"
+    ]
+  },
+  {
+    "model": "manual_fixture",
+    "target": "top.y[1]",
+    "before": [
+      "top.b[5]",
+      "top.mask[1]"
+    ],
+    "after": [
+      "top.b[4]",
+      "top.mask[1]"
+    ],
+    "removed": [
+      "top.b[5]"
+    ],
+    "added": [
+      "top.b[4]"
+    ]
+  },
+  {
+    "model": "manual_fixture",
+    "target": "top.y[2]",
+    "before": [
+      "top.b[6]",
+      "top.mask[2]"
+    ],
+    "after": [
+      "top.b[5]",
+      "top.mask[2]"
+    ],
+    "removed": [
+      "top.b[6]"
+    ],
+    "added": [
+      "top.b[5]"
+    ]
+  },
+  {
+    "model": "manual_fixture",
+    "target": "top.y[3]",
+    "before": [
+      "top.b[7]",
+      "top.mask[3]"
+    ],
+    "after": [
+      "top.b[6]",
+      "top.mask[3]"
+    ],
+    "removed": [
+      "top.b[7]"
+    ],
+    "added": [
+      "top.b[6]"
+    ]
+  },
+  {
+    "model": "manual_fixture",
+    "target": "top.y[4]",
+    "before": [
+      "top.a[0]",
+      "top.mask[4]"
+    ],
+    "after": [
+      "top.a[0]",
+      "top.mask[4]"
+    ],
+    "removed": [],
+    "added": []
+  },
+  {
+    "model": "manual_fixture",
+    "target": "top.y[5]",
+    "before": [
+      "top.a[1]",
+      "top.mask[5]"
+    ],
+    "after": [
+      "top.a[1]",
+      "top.mask[5]"
+    ],
+    "removed": [],
+    "added": []
+  },
+  {
+    "model": "manual_fixture",
+    "target": "top.y[6]",
+    "before": [
+      "top.a[2]",
+      "top.mask[6]"
+    ],
+    "after": [
+      "top.a[2]",
+      "top.mask[6]"
+    ],
+    "removed": [],
+    "added": []
+  },
+  {
+    "model": "manual_fixture",
+    "target": "top.y[7]",
+    "before": [
+      "top.a[3]",
+      "top.mask[7]"
+    ],
+    "after": [
+      "top.a[3]",
+      "top.mask[7]"
+    ],
+    "removed": [],
+    "added": []
+  }
+]
