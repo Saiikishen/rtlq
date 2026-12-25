@@ -1,40 +1,163 @@
-# rtlq · Phase 1
+# RTLQ Phase 2
 
-A C++20, read-only SystemVerilog inspection CLI. It elaborates a selected top with Slang, builds a slang-netlist dependency graph, and reports instance ports, register events and the immediate driver ranges annotated by the graph. A small independent pass over bound Slang expressions explains specific combinational bit connections in the supported subset.
+RTLQ is a C++20 CLI for structural analysis of digital and mixed-signal designs.
+It combines elaborated SystemVerilog, flat SPICE connectivity and explicit
+one-bit analog/digital boundaries in an owned hardware graph. It answers
+which pins, bits and registers are connected. Voltage, timing, polarity,
+sampling thresholds, noise and circuit behavior require separate simulation.
 
-## Try the two designs
+## Run the example
 
-Use the included x64 Windows executable from the extracted project directory. The Microsoft Visual C++ 2022 x64 runtime must be available. Each invocation compiles one revision. Both files define the same modules, so passing them together gives a duplicate definition.
+From the extracted Windows package, use PowerShell and the Visual C++ 2022
+x64 runtime. For a source build, use the executable in your build directory.
+Compile one RTL revision at a time because both files define the same modules.
 
 ```powershell
-.\out\rtlq.exe inspect --top top --target 'top.y[2]' rtl/base.sv
-.\out\rtlq.exe inspect --top top --target 'top.y[2]' rtl/revised.sv --json
-.\out\rtlq.exe inspect --top top --target top.u.d rtl/base.sv
-.\out\rtlq.exe inspect --top top --target 'top.q[2]' rtl/base.sv
+.\out\rtlq.exe graph --top top rtl/base.sv --json
+.\out\rtlq.exe trace --top top rtl/base.sv --direction reverse --target 'top.y[2]'
+.\out\rtlq.exe trace --top top rtl/revised.sv --direction forward --target 'sig:top.b[6]'
+.\out\rtlq.exe trace --top top rtl/base.sv --direction reverse --target 'top.q[2]' --through-state 1 --json
+.\out\rtlq.exe trace --circuit examples/sensor.cir --top top rtl/base.sv --direction forward --target net:sensor
+.\out\rtlq.exe trace --circuit examples/sensor.cir --top top rtl/revised.sv --direction reverse --target net:monitor --json
 ```
 
-To run all six integration checks directly against that binary, with Python 3.9 or later, run `python tests/check.py out/rtlq.exe`. No Python packages are required.
+The original RTL is unchanged. The port binding on line 13 changes from
+`b[7:4]` to `b[6:3]`. Both RTL graphs have 10 nodes and 9 interval edges.
+With the same sensor circuit attached, both have 20 nodes and 21 edges.
 
-| Query | Expected observation |
+| Query | Base | Revised |
+|---|---|---|
+| Inputs of `top.y[2]` | `top.b[6]`, `top.mask[2]` | `top.b[5]`, `top.mask[2]` |
+| Fanout of `top.b[6]` | `top.y[2]`, stops at `top.q[2]` | `top.y[3]`, stops at `top.q[3]` |
+| Fanout of `top.b[7]` | `top.y[3]`, stops at `top.q[3]` | Empty |
+| Structural path from sensor to monitor | Present through bit 2 | Absent, the sensor reaches bit 3 |
+
+The example uses a one-bit input bridge on `top.b[6]` and a one-bit output
+bridge on `top.y[2]`. A structural path through the AND gate can exist even
+when the mask would block the signal at runtime.
+
+## Circuit input
+
+Use `rtlq graph --circuit filter.cir --json` for an analog-only deck without
+bridges. The first line is a SPICE title. Each subsequent line contains a
+two-pin device, a full-line `*` comment, a bridge annotation or the required
+`.end`. The parser accepts R, L, C and independent V/I sources with a static
+value (optionally prefixed by DC). Positive passive values use decimal or
+scientific notation with optional T, G, MEG, K, M, U, N, P or F suffixes.
+Device values retain their input spelling. Subcircuits, transistor models,
+includes, arbitrary directives and expressions are unsupported. The parser
+does not execute netlist commands.
+
+```spice
+Sensor and monitor
+V1 sensor 0 DC 1.8
+R1 sensor sense 1k
+C1 sense 0 100n
+Rload monitor 0 10k
+* rtlq: adc cmp1 sense top.b[6]
+* rtlq: dac mon1 top.y[2] monitor
+.end
+```
+
+ADC annotations connect an existing net to one top-level input bit. DAC
+annotations connect one top-level output bit to an existing net. Each
+creates a named bridge with two directed edges. These comments describe
+the interface in RTLQ only. A SPICE simulator will ignore them. Duplicate
+ADC drivers, invalid bits, reversed port directions, missing nets and
+bridges to net 0 are errors.
+
+## Graph and trace semantics
+
+- `rtlq_core` has no Slang or JSON dependency. Build a `GraphSpec` with
+  `elaborate` and/or `addCircuit`, then construct a `HardwareGraph`.
+  The constructor validates endpoints and bit ranges, sorts the graph,
+  removes duplicate edges and indexes both directions. A single graph
+  supports repeated calls to `trace` after the compiler session ends.
+- External IDs combine a namespace with a canonical path. Examples include
+  `sig:top.u.d`, `dev:r1`, `net:sense` and `bridge:cmp1`. RTL names are
+  hierarchical and case-sensitive. Circuit names are normalized to lowercase.
+  Renaming a node or moving it to another hierarchy changes its ID.
+  Source locations, parameters, insertion order and wiring do not enter IDs.
+  A stable ID tracks a named object. Equivalence between revisions requires separate verification.
+- A data edge maps `src_low + i` to `dst_low + i` for each lane below
+  `width`. Control and clock edges broadcast one bit to the destination range.
+  Device terminal edges store device-to-net pin incidence with `p` or `n`
+  labels. They are traversed in both directions, independent of bias and
+  frequency. Net 0 is a reference boundary, so unrelated grounded circuits
+  do not become connected by the traversal.
+- `--target` accepts typed IDs and plain RTL paths. Quote bit selectors in
+  the shell. A whole bus returns one trace per bit up to 64 bits. Each breadth-first
+  walk tracks node, lane and register depth. The 4,096-step limit per start bit
+  bounds feedback and large fanout. A partial result identifies the cutoff.
+- By default, reverse tracing stops at register outputs. Forward tracing
+  reports prospective register writes as stops and can start at a register
+  output. `--through-state N` allows N register crossings per path. A register
+  may be reached both within budget and at the boundary via different paths.
+  The trace describes possible data, enable and clock dependencies, without
+  evaluating conditions, stored values or elapsed cycles.
+- `graph` and `trace` emit schema `rtlq/phase2` with `--json`. Trace steps keep
+  their original edge orientation in both directions. Each includes the typed
+  endpoint IDs, bit labels, role, operation, source file and line, and the
+  traversal depth before taking the step. `inputs` and `outputs` include
+  top-level digital ports even when a bridge continues the trace.
+  `electrical` lists reached devices, nets and bridges. An empty forward
+  result is valid for an unused input. Detected unsupported consumers mark
+  forward results partial across the design.
+- SystemVerilog support covers simple unsigned descending zero-based vectors,
+  named port connections, constant bit and range selects, concatenation,
+  continuous assignments, equal-width bitwise AND and simple single-edge
+  `always_ff` nonblocking full-register updates with an optional scalar
+  enable. Use single drivers and simple hierarchy. Dynamic indexing, general
+  arithmetic, asynchronous resets, complex procedural flow and aliases are
+  outside the supported subset. Some unsupported constructs can escape
+  detection. Use this tool for structural inspection only.
+
+The original `rtlq inspect --top top --target 'top.y[2]' rtl/base.sv --json`
+keeps the Phase 1 schema. It gets register and driver facts from slang-netlist
+and uses the new graph for reverse tracing. The raw slang-netlist node and
+edge counts describe a different representation.
+
+| Exit | Meaning |
 |---|---|
-| `top.y[2]` | Base reaches `top.b[6]` and `top.mask[2]`. Revised reaches `top.b[5]` and `top.mask[2]`. |
-| `top.y` | The low four data lanes change. The high four and all mask lanes remain connected to the same inputs. |
-| `top.u.d` | The elaborated formal input is split into two drive ranges, 0–3 and 4–7. |
-| `top.q[2]` | The trace stops at state. The register report shows a positive edge on `top.clk`. |
+| 0 | Complete within the supported scope |
+| 2 | Invalid CLI usage |
+| 3 | Invalid circuit, compilation or graph construction |
+| 4 | Unknown target or invalid bit selection |
+| 6 | Partial analysis, check `unknown` or opaque nodes |
+| 7 | Internal error |
 
-The concatenation changes on line 13. The AND expression on line 5 remains the same. Both graphs contain 16 nodes and 16 edges, so counts alone cannot distinguish the revisions. The reference values in `tests/golden.json` came from the earlier hand-mapped model. The C++ program reads the requested RTL every time and never reads that JSON. The comparison runs in the test harness. There is no `diff` command in this phase.
+## Build and test
 
-## Build from source
-
-Use stock CMake 3.28 or later, Ninja, Python 3.9+ (3.11 recommended), and a C++20 compiler. Use an x64 developer shell for Visual Studio 2022 on Windows. GCC 13+ or Clang 17+ are suggested for Linux. Downloading the pinned GitHub archives takes network access on first configure. Keep the build directory short on Windows. Lower the parallel job count if RAM is limited.
+Use a C++20 compiler, Ninja, CMake 3.28+ and Python 3.9+. On Windows use an
+x64 developer shell for Visual Studio 2022 and a short build path. A first
+full configure needs access to GitHub or the local dependency overrides below.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target rtlq --parallel 4
+cmake --build build --parallel 4
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Run `build/rtlq inspect --top top --target 'top.y' rtl/base.sv --json` from the project root after building. Pass multiple files in source order for a design split into several files.
+To build only the standalone graph library, circuit importer and C++ checks
+without downloading dependencies, use CMake 3.25+.
+
+```sh
+cmake -S . -B build-core -DRTLQ_CORE_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-core --config Release
+ctest --test-dir build-core -C Release --output-on-failure
+```
+
+To test a packaged binary directly from the project root, run the following.
+
+```sh
+python tests/check.py out/rtlq.exe
+python tests/check_graph.py out/rtlq.exe
+python tests/check_circuit.py out/rtlq.exe
+```
+
+The tests use hand-mapped values in `tests/golden.json` for reverse traces
+and independently invert them to verify the fanout of all 48 input bus lanes
+across both revisions. The executable never reads this reference file.
 
 ### Dependencies
 
@@ -48,26 +171,3 @@ Run `build/rtlq inspect --top top --target 'top.y' rtl/base.sv --json` from the 
 | `FETCHCONTENT_SOURCE_DIR_BOOST_REGEX` | MikePopoloski/regex |
 | `FETCHCONTENT_SOURCE_DIR_TOMLPLUSPLUS` | marzer/tomlplusplus |
 | `FETCHCONTENT_SOURCE_DIR_JSON` | nlohmann/json |
-
-## How it works
-
-1. The CLI accepts `inspect --top MODULE [--target PATH] [--json] FILE.sv ...`. Omit the target to return hierarchy and register information. Quote bracketed targets in the shell.
-2. The frontend driver checks diagnostics, elaborates the design and visits the instance tree. Before freezing the compilation, the adapter copies the hierarchy and builds a small table of aligned source and destination intervals for the supported connections.
-3. Slang analysis runs before `NetlistGraph::build`. The `netlist`, `registers` and `netlist_drivers` fields use slang-netlist directly. Its driver list covers annotated edges. It can contain both the storage declaration and an assignment site.
-4. The `traces` field follows the separately derived interval table upstream. Each step records the operation and source location. The walk stops at registers, primary inputs or unmodeled expressions. When tracing individual bits, a lane offset is translated at each binding.
-5. The frontend returns owned C++ records. Output serialization happens after the compiler session ends. In JSON mode, stdout contains one object under schema `rtlq/phase1`. Driver diagnostics go to stderr.
-
-| Exit | Meaning |
-|---|---|
-| 0 | Complete inspection in the phase 1 scope |
-| 2 | Invalid CLI usage |
-| 3 | Input, compilation or elaboration error |
-| 4 | Unknown target, invalid bit or an unbounded whole-bus request |
-| 6 | A trace reached unsupported logic or its visit limit. See `unknown`. |
-| 7 | Unexpected exception |
-
-## Limits and validation
-
-The trace experiment supports simple unsigned, zero-based descending packed vectors, direct named port bindings, static literal part-selects, concatenations, plain continuous assignments and equal-width bitwise AND. Use simple module hierarchies with single drivers. Request one bit for buses wider than 64 bits. Each bit walk has a 4,096-state limit. The register summary is separate from the data trace. Timing, clock-domain safety, aliases, inouts, complex procedural logic, multiple drivers, general expression dependencies and equivalence are outside this scope. The guard for unsupported constructs is incomplete for arbitrary SystemVerilog designs. Use the tool for inspection only.
-
-The Windows build was compiled and tested with MSVC 19.44, Ninja 1.10.2, Python 3.11 and local dependency sources verified against their pinned Git blobs. The local shell had no GitHub DNS access and its newest CMake was 3.25. To run the tests, the temporary Slang checkout used a lowered CMake version check and omitted the newer FetchContent exclude option. No upstream C++ files were changed. The normal online fetch path with stock CMake 3.28+ and other operating systems were not tested here. See `out/reports` in the packaged build for captured JSON and test results.

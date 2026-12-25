@@ -8,12 +8,9 @@
 #include "netlist/VisitAll.hpp"
 
 #include <algorithm>
-#include <charconv>
-#include <deque>
 #include <map>
 #include <optional>
 #include <set>
-#include <system_error>
 #include <tuple>
 #include <utility>
 
@@ -60,6 +57,8 @@ struct Run {
     Bits src, dst, width;
     std::string operation;
     Source site;
+    // Control and clock runs broadcast a single source bit to all mapped lanes.
+    Role role = Role::Data;
 };
 
 struct Signal {
@@ -68,6 +67,7 @@ struct Signal {
     bool state = false;
     bool opaque = false;
     std::vector<Run> incoming;
+    bool sequential = false;
 };
 
 bool aligned(const ast::Type& type) {
@@ -101,6 +101,16 @@ bool flatten(const ast::Expression& input, Bits dst, const Source& site,
         return false;
     if (const auto source = name_of(expr); !source.empty()) {
         out.push_back({source, 0, dst, width, op, site});
+        return true;
+    }
+    if (expr.kind == E::ElementSelect) {
+        const auto& sel = expr.as<ast::ElementSelectExpression>();
+        auto source = name_of(sel.value());
+        auto bit = literal(sel.selector());
+        if (source.empty() || !bit || *bit < 0 || width != 1 ||
+            Bits(*bit) >= sel.value().type->getBitWidth())
+            return false;
+        out.push_back({source, Bits(*bit), dst, 1, op, site});
         return true;
     }
     if (expr.kind == E::RangeSelect) {
@@ -141,6 +151,13 @@ class Extract final : public ast::ASTVisitor<Extract> {
     const slang::SourceManager& sm;
     Report& result;
 
+    void markOpaque(Signal& signal) {
+        incomplete = true;
+        signal.opaque = true;
+        signal.incoming.clear();
+        signal.sequential = false;
+    }
+
     Source site(const ast::Expression& expr) const {
         auto loc = expr.sourceRange.start();
         if (!loc.valid()) return {};
@@ -152,15 +169,56 @@ class Extract final : public ast::ASTVisitor<Extract> {
         auto& signal = signals[dst];
         signal.width = width;
         std::vector<Run> runs;
-        if (!signal.incoming.empty() || rhs.type->getBitWidth() != width ||
+        if (signal.opaque || !signal.incoming.empty() || rhs.type->getBitWidth() != width ||
             !flatten(rhs, 0, site(rhs), role, runs))
-            signal.opaque = true;
+            markOpaque(signal);
         else
             signal.incoming = std::move(runs);
     }
 
+    // Stage every write in an always_ff together. A second assignment, an
+    // unsupported branch or a partial write invalidates the entire block.
+    bool capture(const ast::Statement& stmt, const ast::SignalEventControl& event,
+                 const ast::Expression* enable, std::map<std::string, Signal>& pending) {
+        if (auto* block = stmt.as_if<ast::BlockStatement>())
+            return block->blockKind == ast::StatementBlockKind::Sequential &&
+                   capture(block->body, event, enable, pending);
+        if (auto* list = stmt.as_if<ast::StatementList>()) {
+            for (const auto* child : list->list)
+                if (!capture(*child, event, enable, pending)) return false;
+            return true;
+        }
+        if (auto* branch = stmt.as_if<ast::ConditionalStatement>()) {
+            if (enable || branch->ifFalse || branch->conditions.size() != 1 ||
+                branch->conditions.front().pattern) return false;
+            const auto& cond = branch->conditions.front().expr->unwrapImplicitConversions();
+            return cond.type->getBitWidth() == 1 && !name_of(cond).empty() &&
+                   capture(branch->ifTrue, event, &cond, pending);
+        }
+        auto* expression = stmt.as_if<ast::ExpressionStatement>();
+        if (!expression) return false;
+        auto* assign = expression->expr.as_if<ast::AssignmentExpression>();
+        if (!assign || !assign->isNonBlocking() || assign->isCompound() || assign->timingControl)
+            return false;
+        const auto dst = name_of(assign->left());
+        const auto width = assign->left().type->getBitWidth();
+        if (dst.empty() || pending.contains(dst) || assign->right().type->getBitWidth() != width)
+            return false;
+        auto& reg = pending[dst];
+        reg.width = width;
+        reg.sequential = true;
+        if (!flatten(assign->right(), 0, site(assign->left()), "nonblocking", reg.incoming))
+            return false;
+        if (enable)
+            reg.incoming.push_back({name_of(*enable), 0, 0, width, "enable", site(*enable), Role::Control});
+        const auto edge = event.edge == ast::EdgeKind::PosEdge ? "posedge" : "negedge";
+        reg.incoming.push_back({name_of(event.expr), 0, 0, width, edge, site(event.expr), Role::Clock});
+        return true;
+    }
+
 public:
     std::map<std::string, Signal> signals;
+    bool incomplete = false;
 
     Extract(const slang::SourceManager& manager, Report& report) : sm(manager), result(report) {}
 
@@ -169,7 +227,10 @@ public:
         Instance record{inst.getHierarchicalPath(), std::string(inst.getDefinition().name), {}};
         const bool root = record.path == result.top;
         for (const auto* sym : inst.body.getPortList()) {
-            if (sym->kind != ast::SymbolKind::Port) continue;
+            if (sym->kind != ast::SymbolKind::Port) {
+                incomplete = true;
+                continue;
+            }
             const auto& port = sym->as<ast::PortSymbol>();
             const auto& type = port.getType();
             record.ports.push_back({std::string(port.name), direction(port.direction),
@@ -177,16 +238,24 @@ public:
             auto& signal = signals[port.getHierarchicalPath()];
             signal.width = type.getBitWidth();
             signal.input = root && port.direction == Dir::In;
-            signal.opaque |= !aligned(type);
+            if (!aligned(type) || (port.direction != Dir::In && port.direction != Dir::Out))
+                markOpaque(signal);
         }
         result.instances.push_back(std::move(record));
         if (!root) {
             for (const auto* link : inst.getPortConnections()) {
-                if (link->port.kind != ast::SymbolKind::Port) continue;
+                if (link->port.kind != ast::SymbolKind::Port) {
+                    incomplete = true;
+                    continue;
+                }
                 const auto& port = link->port.as<ast::PortSymbol>();
                 const auto* expr = link->getExpression();
-                if (!expr) continue;
                 auto path = port.getHierarchicalPath();
+                if (!expr) {
+                    incomplete = true;
+                    if (port.direction == Dir::In) markOpaque(signals[path]);
+                    continue;
+                }
                 auto width = port.getType().getBitWidth();
                 if (port.direction == Dir::In) {
                     bind(path, width, *expr, "input_binding");
@@ -196,11 +265,14 @@ public:
                     const auto& lhs = expr->kind == E::Assignment ?
                         expr->as<ast::AssignmentExpression>().left() : *expr;
                     const auto actual = name_of(lhs);
-                    if (actual.empty()) continue;
+                    if (actual.empty()) {
+                        incomplete = true;
+                        continue;
+                    }
                     auto& parent = signals[actual];
                     parent.width = lhs.type->getBitWidth();
-                    if (parent.width != width || !parent.incoming.empty())
-                        parent.opaque = true;
+                    if (parent.opaque || parent.width != width || !parent.incoming.empty())
+                        markOpaque(parent);
                     else
                         parent.incoming.push_back({path, 0, 0, width, "output_binding", site(lhs)});
                 }
@@ -211,87 +283,83 @@ public:
 
     void handle(const ast::ContinuousAssignSymbol& symbol) {
         const auto& expr = symbol.getAssignment();
-        if (expr.kind != E::Assignment) return;
+        if (expr.kind != E::Assignment) {
+            incomplete = true;
+            return;
+        }
         const auto& assignment = expr.as<ast::AssignmentExpression>();
         const auto& lhs = assignment.left();
         auto dst = name_of(lhs);
         if (!dst.empty())
             bind(dst, lhs.type->getBitWidth(), assignment.right(), "assign");
-        else if (const auto* s = lhs.getSymbolReference())
-            signals[s->getHierarchicalPath()].opaque = true;
+        else {
+            incomplete = true;
+            if (const auto* s = lhs.getSymbolReference())
+                markOpaque(signals[s->getHierarchicalPath()]);
+        }
+    }
+
+    void handle(const ast::ProceduralBlockSymbol& block) {
+        auto* timed = block.getBody().as_if<ast::TimedStatement>();
+        auto* event = timed ? timed->timing.as_if<ast::SignalEventControl>() : nullptr;
+        std::map<std::string, Signal> pending;
+        if (block.procedureKind != ast::ProceduralBlockKind::AlwaysFF || !event ||
+            event->iffCondition || (event->edge != ast::EdgeKind::PosEdge &&
+                                    event->edge != ast::EdgeKind::NegEdge) ||
+            event->expr.type->getBitWidth() != 1 || name_of(event->expr).empty() ||
+            !capture(timed->stmt, *event, nullptr, pending) || pending.empty()) {
+            incomplete = true;
+            return;
+        }
+        for (auto& [path, reg] : pending) {
+            auto& signal = signals[path];
+            if (signal.input || signal.opaque || !signal.incoming.empty())
+                markOpaque(signal);
+            else
+                signal = std::move(reg);
+        }
     }
 };
 
-std::string label(const std::string& path, Bits bit) {
-    return path + "[" + std::to_string(bit) + "]";
-}
+// Keep the Slang-dependent part confined to extraction. Only owned values and
+// typed paths enter the graph. Output registers retain both roles.
+GraphSpec project(const Extract& extracted, const Report& report) {
+    std::set<std::string> outputs;
+    for (const auto& instance : report.instances)
+        if (instance.path == report.top)
+            for (const auto& port : instance.ports)
+                if (port.direction == "output") outputs.insert(instance.path + "." + port.name);
 
-Trace walk(const std::map<std::string, Signal>& signals, const std::string& path, Bits lane) {
-    Trace answer{label(path, lane), {}, {}, {}, {}};
-    using Key = std::pair<std::string, Bits>;
-    std::deque<Key> queue{{path, lane}};
-    std::set<Key> seen;
-    while (!queue.empty()) {
-        auto current = queue.front();
-        queue.pop_front();
-        if (!seen.insert(current).second) continue;
-        auto& [name, bit] = current;
-        auto id = label(name, bit);
-        const auto it = signals.find(name);
-        if (seen.size() > 4096) {
-            answer.unknown.emplace_back("visit_limit");
-            break;
-        }
-        if (it == signals.end() || bit >= it->second.width) {
-            answer.unknown.push_back(id);
+    GraphSpec spec;
+    spec.incomplete = extracted.incomplete;
+    for (const auto& [path, signal] : extracted.signals) {
+        if (!signal.width || path.empty()) {
+            spec.incomplete = true;
             continue;
         }
-        auto& signal = it->second;
-        if (signal.state) {
-            answer.stops.push_back(id);
-        } else if (signal.opaque) {
-            answer.unknown.push_back(id);
-        } else if (signal.input) {
-            answer.inputs.push_back(id);
-        } else {
-            bool mapped = false;
-            for (auto& run : signal.incoming) {
-                if (bit < run.dst || bit - run.dst >= run.width) continue;
-                const Bits src_bit = run.src + (bit - run.dst);
-                queue.emplace_back(run.source, src_bit);
-                answer.steps.push_back({label(run.source, src_bit), id, run.operation, run.site});
-                mapped = true;
-            }
-            if (!mapped) answer.unknown.push_back(id);
+        const bool state = signal.state || signal.sequential;
+        const bool output = outputs.contains(path);
+        const Kind kind = state ? Kind::Register : signal.input ? Kind::Input :
+                          output ? Kind::Output : Kind::Signal;
+        const bool undriven = !signal.input && signal.incoming.empty();
+        bool opaque = signal.opaque || undriven || (state && !signal.sequential);
+        for (const auto& run : signal.incoming) {
+            auto src = extracted.signals.find(run.source);
+            if (src == extracted.signals.end() || !src->second.width) opaque = true;
         }
+        spec.nodes.push_back({path, kind, signal.width, opaque, output, {}, {}, {}});
+        if (opaque) continue;
+        for (const auto& run : signal.incoming)
+            spec.edges.push_back({"sig:" + run.source, "sig:" + path, run.src, run.dst,
+                                  run.width, run.role, run.operation, run.site});
     }
-    if (answer.inputs.empty() && answer.stops.empty() && answer.unknown.empty())
-        answer.unknown.emplace_back("no_terminal");
-    std::sort(answer.inputs.begin(), answer.inputs.end());
-    return answer;
+    return spec;
 }
 
 void query(Report& report, const nl::NetlistGraph& graph,
-           const Extract& extractor, const std::string& target) {
-    std::string name = target;
-    std::optional<Bits> select;
-    if (!target.empty() && target.back() == ']') {
-        auto start = target.rfind('[');
-        if (start == std::string::npos) throw TargetError("Malformed bit select");
-        name.resize(start);
-        Bits bit{};
-        auto end = target.data() + target.size() - 1;
-        auto [ptr, ec] = std::from_chars(target.data() + start + 1, end, bit);
-        if (ec != std::errc{} || ptr != end) throw TargetError("Expected one unsigned bit");
-        select = bit;
-    }
-    auto it = extractor.signals.find(name);
-    if (it == extractor.signals.end()) throw TargetError("Unknown signal: " + name);
-    auto width = it->second.width;
-    if (width == 0 || (select && *select >= width)) throw TargetError("Bit outside signal width");
-    if (!select && width > 64) throw TargetError("Select one bit of a bus wider than 64");
-    const auto low = select.value_or(0);
-    const auto high = select.value_or(width - 1);
+           const HardwareGraph& hardware, const std::string& target) {
+    const auto [id, low, high] = hardware.select(target);
+    const auto name = id.substr(4);
     for (const auto& d : graph.getBitDrivers(name, {int32_t(low), int32_t(high)})) {
         auto loc = d.driver->getLocation();
         report.drivers.push_back({driver_kind(d.driver->kind),
@@ -305,13 +373,11 @@ void query(Report& report, const nl::NetlistGraph& graph,
     };
     std::sort(report.drivers.begin(), report.drivers.end(),
               [&](const auto& a, const auto& b) { return key(a) < key(b); });
-    for (Bits bit = low; bit <= high; ++bit)
-        report.traces.push_back(walk(extractor.signals, name, bit));
+    report.traces = hardware.trace(target, Direction::Reverse);
 }
-} // namespace
 
-Report inspect(const std::string& top, const std::vector<std::string>& files,
-               const std::string& target) {
+GraphSpec compile(const std::string& top, const std::vector<std::string>& files,
+                  Report& report, const std::string& target) {
     slang::driver::Driver driver;
     driver.addStandardArgs();
     std::vector<const char*> args{"rtlq", "--top", top.c_str()};
@@ -326,7 +392,6 @@ Report inspect(const std::string& top, const std::vector<std::string>& files,
     const auto& root = comp->getRoot();
     if (root.topInstances.size() != 1) throw BuildError("Expected one elaborated top");
 
-    Report report;
     report.top = root.topInstances.front()->getHierarchicalPath();
     nl::VisitAll visit;
     root.visit(visit);
@@ -359,7 +424,24 @@ Report inspect(const std::string& top, const std::vector<std::string>& files,
         return std::tie(a.path, a.site.file, a.site.line, a.events) <
                std::tie(b.path, b.site.file, b.site.line, b.events);
     });
-    if (!target.empty()) query(report, graph, extractor, target);
+    auto spec = project(extractor, report);
+    if (!target.empty()) {
+        query(report, graph, HardwareGraph(std::move(spec)), target);
+        return {};
+    }
+    return spec;
+}
+} // namespace
+
+GraphSpec elaborate(const std::string& top, const std::vector<std::string>& files) {
+    Report report;
+    return compile(top, files, report, {});
+}
+
+Report inspect(const std::string& top, const std::vector<std::string>& files,
+               const std::string& target) {
+    Report report;
+    compile(top, files, report, target);
     return report;
 }
 } // namespace rtlq

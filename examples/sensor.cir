@@ -1,0 +1,8 @@
+Sensor filter and monitor load (structural example)
+V1 sensor 0 DC 1.8
+R1 sensor sense 1k
+C1 sense 0 100n
+Rload monitor 0 10k
+* rtlq: adc cmp1 sense top.b[6]
+* rtlq: dac mon1 top.y[2] monitor
+.end
