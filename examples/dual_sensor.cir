@@ -1,0 +1,14 @@
+Two divider taps feed adjacent input bits. The monitor reads lane 2.
+Vref supply 0 3
+.subckt divider pos neg params: upper=1k lower=2k
+Rtop pos tap {upper}
+Rbottom tap neg {lower}
+Cfilter tap neg 100n
+.ends divider
+Xhigh supply 0 divider
+Xlow supply 0 divider upper=2k lower=1k
+Rload monitor 0 10k
+* rtlq: adc high xhigh/tap top.b[6]
+* rtlq: adc low xlow/tap top.b[5]
+* rtlq: dac mon top.y[2] monitor
+.end

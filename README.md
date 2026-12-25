@@ -1,12 +1,84 @@
-# RTLQ Phase 2
+# RTLQ Phase 3
 
-RTLQ is a C++20 CLI for structural analysis of digital and mixed-signal designs.
-It combines elaborated SystemVerilog, flat SPICE connectivity and explicit
-one-bit analog/digital boundaries in an owned hardware graph. It answers
-which pins, bits and registers are connected. Voltage, timing, polarity,
-sampling thresholds, noise and circuit behavior require separate simulation.
+RTLQ combines SystemVerilog and hierarchical SPICE decks in a C++20 hardware
+graph. Use `graph` and `trace` to inspect connectivity. Use `dc` to calculate
+steady-state voltages and currents and evaluate one-bit ADC and DAC bridges
+under explicit input and register values.
 
-## Run the example
+## Try a mixed-signal operating point
+
+The two 3 V resistor dividers in `examples/dual_sensor.cir` produce 2 V and
+1 V at their taps. Each drives a comparator with a 1.5 V threshold. The DAC
+reads output bit 2 and drives a 10 kΩ load. Run from the repository root.
+
+```powershell
+# Full build with Slang
+.\build\rtlq.exe dc --circuit examples/divider.cir
+.\build\rtlq.exe dc --top top rtl/base.sv --circuit examples/dual_sensor.cir --adc high=1.5 --adc low=1.5 --dac 'mon=0,1.8' --set 'top.mask[2]=1' --json
+```
+
+The standalone build reads the same digital graph from any Phase 2 or later
+RTLQ frontend. To compare both designs in PowerShell using the two local executables,
+run the following.
+
+```powershell
+foreach ($rev in 'base','revised') {
+    .\out\rtlq.exe graph --top top "rtl/$rev.sv" --json |
+        .\out\rtlq-analog.exe dc --rtl-graph - --circuit examples/dual_sensor.cir --adc high=1.5 --adc low=1.5 --dac 'mon=0,1.8' --set 'top.mask[2]=1'
+}
+```
+
+| Design | Data selected for `top.y[2]` | Comparator result | Monitor voltage | Load current |
+|---|---|---|---|---|
+| `rtl/base.sv` | `top.b[6]` from `net:xhigh/tap` | 1 | 1.8 V | 180 µA |
+| `rtl/revised.sv` | `top.b[5]` from `net:xlow/tap` | 0 | 0 V | 0 A |
+
+Set `top.mask[2]=0` to drive both monitors low. To inspect why the readings
+differ, replace `dc` and its stimulus options with
+`trace --direction reverse --target net:monitor`, retaining the circuit and
+RTL input. The changed input binding is on line 13 of each SystemVerilog file.
+
+### DC model and CLI contract
+
+- For analog-only decks, run `rtlq dc --circuit examples/divider.cir --json`.
+  Voltages are relative to node 0. Positive current flows from the first
+  device pin to the second. DAC current is positive from its net to ground,
+  so a DAC supplying the load reports negative current.
+- The core uses modified nodal analysis for linear resistors, independent DC
+  voltage and current sources, open capacitors and shorted inductors. The
+  dense solver supports 512 unknowns, counting non-reference net voltages
+  and currents through voltage sources, inductors and DACs. It checks current
+  balance and voltage constraints after solving. Floating nodes and conflicting
+  ideal sources can make an operating point unsolvable.
+- Repeat `--adc NAME=THRESHOLD` and `--dac NAME=LOW,HIGH` once per bridge.
+  An ideal ADC draws no current and returns 1 when its computed voltage is
+  at least the threshold. An ideal DAC imposes a voltage relative to node
+  0, with LOW < HIGH. All levels are volts and accept SPICE suffixes.
+- Use `--set 'top.mask[2]=1'` for each external input or stored register bit
+  required by a DAC. Values are binary. Unused lanes need no stimulus. A
+  fixed input cannot also be driven by an ADC. RTLQ follows bit mappings,
+  concatenations, direct assignments and bitwise AND. All operands of an AND
+  must be specified, even when one is zero. Registers retain the supplied
+  value throughout the solve. The evaluator limits recursion to 256 levels
+  and bounds the number of evaluated bits.
+- For up to six DACs the engine tries each combination of low and high drives,
+  solves the circuit, samples the ADCs and checks the resulting logic against
+  the proposed drives. It returns only a unique consistent point. A solution
+  says nothing about stability over time. Incomplete mixed-signal graphs,
+  missing stimulus, logic loops, ambiguous feedback and failed DC solves
+  yield diagnostics. There is no transient, AC, noise or transistor simulation.
+- With `--json`, `dc` emits one `rtlq/phase3` object. `volts` and `amps` map
+  typed IDs to SI values. `logic` holds fixed bits, ADC outputs and evaluated
+  lanes as booleans. The `adc` and `dac` arrays identify each net, RTL bit,
+  conversion setting and result. An error object has `code` and `message`
+  and omits the numerical result.
+- `graph`, `trace` and `dc` accept either SystemVerilog sources with `--top`
+  in the full build or `--rtl-graph FILE.json` in either build. Use `-` for
+  standard input. Export a digital-only `graph --json` before attaching a
+  circuit. A snapshot represents its export time. Regenerate it after RTL
+  changes. The loader validates the graph format without consulting source files.
+
+## Structural examples
 
 From the extracted Windows package, use PowerShell and the Visual C++ 2022
 x64 runtime. For a source build, use the executable in your build directory.
@@ -38,15 +110,36 @@ when the mask would block the signal at runtime.
 
 ## Circuit input
 
-Use `rtlq graph --circuit filter.cir --json` for an analog-only deck without
-bridges. The first line is a SPICE title. Each subsequent line contains a
-two-pin device, a full-line `*` comment, a bridge annotation or the required
-`.end`. The parser accepts R, L, C and independent V/I sources with a static
+Use `rtlq graph --circuit examples/divider.cir --json` for an analog-only deck
+without bridges. The first line is a SPICE title and the deck ends with
+`.end`. The parser accepts full-line `*` comments, subcircuits, R, L, C
+and independent V/I sources with a static
 value (optionally prefixed by DC). Positive passive values use decimal or
 scientific notation with optional T, G, MEG, K, M, U, N, P or F suffixes.
-Device values retain their input spelling. Subcircuits, transistor models,
-includes, arbitrary directives and expressions are unsupported. The parser
-does not execute netlist commands.
+M means milli and MEG means mega. Device values retain their resolved
+spelling. Transistor models, file includes, arbitrary directives and
+arithmetic expressions are unsupported. The parser never executes commands.
+
+```spice
+Example with one instance and two named parameters
+V1 supply 0 3
+.subckt divider pos neg params: upper=1k lower=2k
+Rtop pos tap {upper}
+Rbottom tap neg {lower}
+.ends divider
+Xlow supply 0 divider upper=2k lower=1k
+.end
+```
+
+Instances bind positional pins. An X instance may refer to a definition
+later in the deck. Parameters have literal defaults. Use `{name}` as an
+entire device value or as an override passed to a child. Device IDs such as
+`dev:xlow/rtop` and private nets such as `net:xlow/tap` include the instance
+path. Pins resolve to the caller's nets and 0 is the only global reference.
+Bridge annotations belong at the top level and can name internal nets with
+the slash path. Device source lines refer to their definition. Recursive
+calls, nested definitions, more than 32 instance levels or expansions above
+100,000 combined devices and instance calls are rejected.
 
 ```spice
 Sensor and monitor
@@ -110,7 +203,7 @@ bridges to net 0 are errors.
   enable. Use single drivers and simple hierarchy. Dynamic indexing, general
   arithmetic, asynchronous resets, complex procedural flow and aliases are
   outside the supported subset. Some unsupported constructs can escape
-  detection. Use this tool for structural inspection only.
+  detection. Use the DC evaluator only with the documented RTL subset.
 
 The original `rtlq inspect --top top --target 'top.y[2]' rtl/base.sv --json`
 keeps the Phase 1 schema. It gets register and driver facts from slang-netlist
@@ -123,6 +216,7 @@ edge counts describe a different representation.
 | 2 | Invalid CLI usage |
 | 3 | Invalid circuit, compilation or graph construction |
 | 4 | Unknown target or invalid bit selection |
+| 5 | Invalid DC setup, missing stimulus or no unique solvable point |
 | 6 | Partial analysis, check `unknown` or opaque nodes |
 | 7 | Internal error |
 
@@ -138,7 +232,19 @@ cmake --build build --parallel 4
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-To build only the standalone graph library, circuit importer and C++ checks
+For an offline circuit CLI, use CMake 3.25+ and a local nlohmann/json 3.12
+include directory containing `nlohmann/json.hpp`. The optional
+`RTLQ_TEST_FRONTEND` path enables testing both SystemVerilog revisions through
+an existing RTLQ executable. This configuration builds `rtlq-analog` and
+supports `graph`, `trace` and `dc` with circuits or digital graph snapshots.
+
+```sh
+cmake -S . -B build-analog -G Ninja -DCMAKE_BUILD_TYPE=Release -DRTLQ_ANALOG_ONLY=ON -DRTLQ_JSON_INCLUDE_DIR=/path/to/single_include -DRTLQ_TEST_FRONTEND=/path/to/rtlq
+cmake --build build-analog --parallel 4
+ctest --test-dir build-analog -C Release --output-on-failure
+```
+
+To build only the standalone graph library, circuit importer, DC engine and C++ checks
 without downloading dependencies, use CMake 3.25+.
 
 ```sh
@@ -153,6 +259,8 @@ To test a packaged binary directly from the project root, run the following.
 python tests/check.py out/rtlq.exe
 python tests/check_graph.py out/rtlq.exe
 python tests/check_circuit.py out/rtlq.exe
+python tests/check_hierarchy.py out/rtlq-analog.exe
+python tests/check_dc.py out/rtlq-analog.exe out/rtlq.exe
 ```
 
 The tests use hand-mapped values in `tests/golden.json` for reverse traces
