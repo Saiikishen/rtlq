@@ -1,0 +1,6 @@
+Series RLC band-pass, measure the voltage across the load
+Vin in 0 DC 0
+L1 in a 10m
+C1 a out 100n
+Rload out 0 100
+.end

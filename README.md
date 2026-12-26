@@ -1,9 +1,112 @@
-# RTLQ Phase 3
+# RTLQ Phase 4
 
 RTLQ combines SystemVerilog and hierarchical SPICE decks in a C++20 hardware
 graph. Use `graph` and `trace` to inspect connectivity. Use `dc` to calculate
 steady-state voltages and currents and evaluate one-bit ADC and DAC bridges
-under explicit input and register values.
+under explicit input and register values. Use `ac` for a frequency sweep
+and `tran` for a step or pulse response. Both commands can emit a plot,
+a table of samples or machine-readable JSON.
+
+## Run a frequency sweep
+
+These PowerShell commands use the standalone circuit executable from the
+repository root. With a full build, substitute `.\build\rtlq.exe`.
+
+```powershell
+.\out\rtlq-analog.exe ac --circuit examples/rc.cir --source Vin --target net:out --start 1 --stop 1meg --points 601 --svg | Set-Content -Encoding utf8 rc.svg
+.\out\rtlq-analog.exe ac --circuit examples/rlc.cir --source Vin --target net:out --start 1k --stop 10k --points 1001 --json
+```
+
+The first command plots the magnitude and phase of a 1 kΩ, 100 nF
+low-pass filter. Its theoretical cutoff is 1,591.55 Hz. The sweep estimates
+1,591.49 Hz. The second command measures a series RLC band-pass across
+the load. Its sampled peak is near 5.04 kHz, with half-power frequencies
+near 4.30 and 5.89 kHz.
+
+- Choose an independent V or I source by name or device ID. The selected
+  source has a unit phasor at zero phase. Other independent sources and
+  ideal DACs have zero small-signal drive. ADCs draw no current. AC analyzes
+  the linear electrical network with fixed digital drives. Use `tran` to see
+  switching across a bridge.
+- Give one `--target` net voltage or device current. `--start` and `--stop`
+  are positive frequencies in Hz. The logarithmic sweep includes both
+  endpoints and defaults to 101 points. Use `--points` for 2 to 10,001.
+  SPICE suffixes apply to all dimensional values, including `m` for milli
+  and `meg` for mega.
+- The `rtlq/phase4` JSON response includes a `samples` array with
+  `frequency_hz`, `real`, `imag`, `magnitude`, `db` and `phase_deg`. The
+  response unit is the target unit divided by the source unit. The dB
+  value is 20 log10 of the numerical magnitude in these units. Zero
+  magnitude has undefined phase and dB, represented by JSON nulls, blank
+  CSV fields and gaps in the plot.
+- `peak_hz` identifies the largest sampled magnitude. The nearest
+  `lower_half_power_hz` and `upper_half_power_hz` use interpolation in dB
+  versus log frequency at 3.0103 dB below that peak. An unbracketed or
+  undefined crossing is null. Widen the range or increase the point count
+  if a narrow peak may have been missed.
+
+## Simulate an analog step or mixed-signal pulse
+
+```powershell
+.\out\rtlq-analog.exe tran --circuit examples/rc.cir --source Vin --to 1.8 --step 1u --stop 500u --target net:out --target dev:r1 --csv | Set-Content -Encoding utf8 step.csv
+
+foreach ($rev in 'base','revised') {
+    .\out\rtlq.exe graph --top top "rtl/$rev.sv" --json |
+        .\out\rtlq-analog.exe tran --rtl-graph - --circuit examples/sensor.cir --source V1 --to 0 --delay 50u --width 300u --step 1u --stop 700u --adc cmp1=900m --dac 'mon1=0,1.8' --set 'top.mask[2]=1' --set 'top.b[5]=0' --target net:sense --target bridge:cmp1 --target net:monitor --svg |
+        Set-Content -Encoding utf8 "$rev.svg"
+}
+```
+
+The pulse pulls the sensor source from 1.8 V to 0 V for 300 µs. The 100 µs
+RC time constant delays the comparator response. At a 1 µs step the first
+low sample is at 120 µs and the first subsequent high sample is at 415 µs.
+
+| Revision | ADC on `top.b[6]` | DAC reading `top.y[2]` |
+|---|---|---|
+| Base | High, low, high | 1.8 V, 0 V, 1.8 V |
+| Revised | High, low, high | 0 V throughout |
+
+The revised binding routes bit 6 to lane 3. Lane 2 now reads bit 5, which
+the command holds low. Change `--svg` to `--json` and remove the file
+redirection to inspect `transitions` and the underlying samples.
+
+### Time and waveform conventions
+
+- `--to` is the **absolute** voltage or current after the step. The source
+  begins at its DC value. `--delay` defaults to zero. With `--width` it
+  returns to the initial value after one pulse. Times are seconds.
+- The initial sample is the deck's DC operating point. Backward Euler
+  uses the previous capacitor voltages and inductor currents. The time
+  grid ends intervals at stimulus edges and at `--stop`, shortening
+  `--step` as needed. The sample at a source edge is the pre-change
+  value. The next interval uses the changed drive.
+- The solver reevaluates ideal ADCs, combinational mappings and DACs at
+  every sample. Each candidate drive starts from the same accepted history.
+  Missing or ambiguous operating points fail the run. Register values stay
+  fixed. This model omits propagation delay, hysteresis and clock scheduling.
+  Decrease the step to check convergence, especially for oscillatory circuits.
+  Backward Euler introduces numerical damping.
+- Repeat `--target` for up to six net voltages, device currents or bridge
+  bits. In JSON each entry of `waves` has a `target`, `unit` and `values`
+  aligned with `time_s`. Each transition reports the bridge, RTL signal,
+  new bit, index and adjacent sample times. These bound the observed
+  change to the sampling interval. Intermediate changes may go undetected.
+- For a step, `final_dc` uses a separate steady-state solve. The
+  `settling_2pct_s` estimate measures from the source edge to the first
+  sample that stays within 2% of the DC swing through the end of the run.
+  At least two final samples must be in band. For the RC example this
+  takes 394 µs. The estimate is null for pulses, bits, negligible swings,
+  an unavailable final DC point or insufficient settling time.
+- Use one output option. `--svg` produces a self-contained plot with
+  half-power or transition markers. Closely spaced marker labels are
+  suppressed. `--csv` streams a header and numeric samples. `--json`
+  includes metadata and metrics. Default output is a human-readable table.
+  Each format goes to stdout. New analysis errors use `AC_ERROR` or
+  `TRAN_ERROR` with exit 5.
+- A run is limited to 10,001 samples and 10,000 bridge transitions.
+  Dense analysis also bounds estimated work by the number of solves,
+  unknowns and graph size. Use fewer samples or a smaller circuit if a
+  work limit is reached. A failed analysis emits no partial waveform.
 
 ## Try a mixed-signal operating point
 
@@ -66,13 +169,13 @@ RTL input. The changed input binding is on line 13 of each SystemVerilog file.
   the proposed drives. It returns only a unique consistent point. A solution
   says nothing about stability over time. Incomplete mixed-signal graphs,
   missing stimulus, logic loops, ambiguous feedback and failed DC solves
-  yield diagnostics. There is no transient, AC, noise or transistor simulation.
+  yield diagnostics. Noise and transistor models are outside this release.
 - With `--json`, `dc` emits one `rtlq/phase3` object. `volts` and `amps` map
   typed IDs to SI values. `logic` holds fixed bits, ADC outputs and evaluated
   lanes as booleans. The `adc` and `dac` arrays identify each net, RTL bit,
   conversion setting and result. An error object has `code` and `message`
   and omits the numerical result.
-- `graph`, `trace` and `dc` accept either SystemVerilog sources with `--top`
+- `graph`, `trace`, `dc`, `ac` and `tran` accept either SystemVerilog sources with `--top`
   in the full build or `--rtl-graph FILE.json` in either build. Use `-` for
   standard input. Export a digital-only `graph --json` before attaching a
   circuit. A snapshot represents its export time. Regenerate it after RTL
@@ -203,7 +306,7 @@ bridges to net 0 are errors.
   enable. Use single drivers and simple hierarchy. Dynamic indexing, general
   arithmetic, asynchronous resets, complex procedural flow and aliases are
   outside the supported subset. Some unsupported constructs can escape
-  detection. Use the DC evaluator only with the documented RTL subset.
+  detection. Use the DC and transient evaluators only with the documented RTL subset.
 
 The original `rtlq inspect --top top --target 'top.y[2]' rtl/base.sv --json`
 keeps the Phase 1 schema. It gets register and driver facts from slang-netlist
@@ -216,7 +319,7 @@ edge counts describe a different representation.
 | 2 | Invalid CLI usage |
 | 3 | Invalid circuit, compilation or graph construction |
 | 4 | Unknown target or invalid bit selection |
-| 5 | Invalid DC setup, missing stimulus or no unique solvable point |
+| 5 | Analysis failed, missing stimulus, work limit or no unique solvable point |
 | 6 | Partial analysis, check `unknown` or opaque nodes |
 | 7 | Internal error |
 
@@ -236,7 +339,7 @@ For an offline circuit CLI, use CMake 3.25+ and a local nlohmann/json 3.12
 include directory containing `nlohmann/json.hpp`. The optional
 `RTLQ_TEST_FRONTEND` path enables testing both SystemVerilog revisions through
 an existing RTLQ executable. This configuration builds `rtlq-analog` and
-supports `graph`, `trace` and `dc` with circuits or digital graph snapshots.
+supports `graph`, `trace`, `dc`, `ac` and `tran` with circuits or digital graph snapshots.
 
 ```sh
 cmake -S . -B build-analog -G Ninja -DCMAKE_BUILD_TYPE=Release -DRTLQ_ANALOG_ONLY=ON -DRTLQ_JSON_INCLUDE_DIR=/path/to/single_include -DRTLQ_TEST_FRONTEND=/path/to/rtlq
@@ -244,7 +347,7 @@ cmake --build build-analog --parallel 4
 ctest --test-dir build-analog -C Release --output-on-failure
 ```
 
-To build only the standalone graph library, circuit importer, DC engine and C++ checks
+To build only the standalone graph library, circuit importer, solvers and C++ checks
 without downloading dependencies, use CMake 3.25+.
 
 ```sh
@@ -261,6 +364,7 @@ python tests/check_graph.py out/rtlq.exe
 python tests/check_circuit.py out/rtlq.exe
 python tests/check_hierarchy.py out/rtlq-analog.exe
 python tests/check_dc.py out/rtlq-analog.exe out/rtlq.exe
+python tests/check_waves.py out/rtlq-analog.exe out/rtlq.exe
 ```
 
 The tests use hand-mapped values in `tests/golden.json` for reverse traces

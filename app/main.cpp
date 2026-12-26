@@ -2,6 +2,7 @@
 #include "rtlq/circuit.hpp"
 #include "dc_command.hpp"
 #include "rtl_graph.hpp"
+#include "wave_command.hpp"
 #include <charconv>
 #include <utility>
 #include <nlohmann/json.hpp>
@@ -22,7 +23,12 @@ constexpr auto usage =
     "rtlq trace --direction forward|reverse --target NODE [--through-state N]\n"
     "           [RTL input] [--circuit FILE.cir] [--json]\n"
     "rtlq dc --circuit FILE.cir [RTL input] [--adc NAME=THRESHOLD]\n"
-    "        [--dac NAME=LOW,HIGH] [--set BIT=0|1] [--json]";
+    "        [--dac NAME=LOW,HIGH] [--set BIT=0|1] [--json]\n"
+    "rtlq ac --circuit FILE.cir [RTL input] --source DEVICE --target NODE\n"
+    "        --start HZ --stop HZ [--points COUNT] [--json|--csv|--svg]\n"
+    "rtlq tran --circuit FILE.cir [RTL input] --source DEVICE --to VALUE\n"
+    "          --step SEC --stop SEC [--delay SEC] [--width SEC] --target NODE ...\n"
+    "          [--adc NAME=THRESHOLD] [--dac NAME=LOW,HIGH] [--set BIT=0|1] [--json|--csv|--svg]";
 constexpr auto schema = "rtlq/phase1";
 constexpr auto graphSchema = "rtlq/phase2";
 
@@ -169,7 +175,9 @@ int main(int argc, char** argv) {
     const std::string_view command = argc > 1 ? argv[1] : "";
     const bool legacy = command == "inspect";
     const bool dc = command == "dc";
-    const auto responseSchema = legacy ? schema : dc ? rtlq::dcSchema : graphSchema;
+    const bool tran = command == "tran";
+    const bool wave = command == "ac" || tran;
+    const auto responseSchema = legacy ? schema : dc ? rtlq::dcSchema : wave ? rtlq::waveSchema : graphSchema;
     auto fail = [json, responseSchema](int code, const char* reason, const char* message) {
         if (json)
             std::cout << Json{{"schema",responseSchema},{"status","error"},{"code",reason},
@@ -183,14 +191,19 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool trace = command == "trace";
-    if (!legacy && !trace && !dc && command != "graph") return fail(2,"USAGE",usage);
+    if (!legacy && !trace && !dc && !wave && command != "graph") return fail(2,"USAGE",usage);
+    rtlq::WaveCommand analysis(command == "ac", json);
     std::string top, target, circuit, direction, budget, snapshot;
     rtlq::Bias bias;
     std::vector<std::string> files;
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--json") continue;
-        if (dc && (arg == "--adc" || arg == "--dac" || arg == "--set")) {
+        if (wave) {
+            try { if (analysis.consume(arg, i, argc, argv)) continue; }
+            catch (const std::invalid_argument& e) { return fail(2, "USAGE", e.what()); }
+        }
+        if ((dc || tran) && (arg == "--adc" || arg == "--dac" || arg == "--set")) {
             if (++i >= argc || argv[i][0] == '-') return fail(2,"USAGE",usage);
             try { rtlq::addBias(bias, arg, argv[i]); }
             catch (const std::invalid_argument& e) { return fail(2, "USAGE", e.what()); }
@@ -212,7 +225,7 @@ int main(int argc, char** argv) {
             files.push_back(arg);
     }
     if (files.empty() != top.empty() || (!snapshot.empty() && !files.empty()) ||
-        (files.empty() && snapshot.empty() && circuit.empty()) || (dc && circuit.empty()))
+        (files.empty() && snapshot.empty() && circuit.empty()) || ((dc || wave) && circuit.empty()))
         return fail(2,"USAGE",usage);
 #ifdef RTLQ_ANALOG_ONLY
     if (legacy || !files.empty())
@@ -235,6 +248,10 @@ int main(int argc, char** argv) {
 #endif
             if (!circuit.empty()) rtlq::addCircuit(spec, circuit);
             const rtlq::HardwareGraph graph(std::move(spec));
+            if (wave) {
+                analysis.run(graph, bias, top);
+                return 0;
+            }
             if (dc) {
                 const auto point = rtlq::operatingPoint(graph, bias);
                 rtlq::printDc(point, bias, top, json);
@@ -265,7 +282,9 @@ int main(int argc, char** argv) {
     } catch (const rtlq::TargetError& e) {
         return fail(4,"TARGET_ERROR",e.what());
     } catch (const rtlq::DcError& e) {
-        return fail(5,"DC_ERROR",e.what());
+        return fail(5, dc ? "DC_ERROR" : tran ? "TRAN_ERROR" : "AC_ERROR", e.what());
+    } catch (const std::invalid_argument& e) {
+        return fail(2,"USAGE",e.what());
     } catch (const std::exception& e) {
         return fail(7,"INTERNAL_ERROR",e.what());
     }

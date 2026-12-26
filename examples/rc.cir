@@ -1,0 +1,5 @@
+First-order low-pass, 100 us time constant
+Vin in 0 DC 0
+R1 in out 1k
+C1 out 0 100n
+.end
